@@ -9,7 +9,7 @@ The game folder is the one that contains tlou-i.exe. gui.py is the windowed fron
     added per-surface vetoes to the melee wall detector (collision flag "NoMeleeKill" and object tag
     "disable-melee-env") plus an extra free-space validation in IsAgainstWallForMelee. All three are skipped.
  2. Game scripts. build/pc/main/bin.psarc is extracted to build/pc/main/bin (the game then reads the loose
-    scripts) and renamed to bin.psarc.original. Four scripts are changed:
+    scripts) and renamed to bin.psarc.original. Five scripts are changed:
     - melee/t1x/stairs/joel-stairs-attacks.bin
         * stairs grab-and-throw finisher (joel-fist-stairs-up-finisher): ships complete in Part I but no
           move list uses it; it is added to the fist move lists. Human enemies only, as in the game data.
@@ -18,6 +18,9 @@ The game folder is the one that contains tlou-i.exe. gui.py is the windowed fron
           clearance from walls 3.0 -> 1.5 m, and a copy for human enemies (the game only defines it for
           infected; the copy uses the human victim animation def-fist-kick-off-ledge, which ships unused).
     - weapon-gameplay.bin, melee/melee-lists.bin: the fist move lists get the two moves.
+    - melee/buddy-standing/npc-vs-buddy-grabs.bin: rescue shout. As in the original game, Joel shouts
+      ("Let her go!", "Son of a bitch!", "Get off!"...) when he hits the enemy that is grabbing his companion.
+      Part I ships the lines but nothing requests them.
     - modules.bin: new file sizes and the new attacks among the module symbols.
 "uninstall" restores the original executables and bin.psarc and deletes the loose script folder.
 
@@ -35,7 +38,7 @@ import struct
 import subprocess
 import sys
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 MOD = "Classic Melee Restored"
 EXES = ("tlou-i.exe", "tlou-i-l.exe")
 MARKER = "classic_melee_restored.json"       # inside build/pc/main/bin: the loose folder was made by this mod
@@ -597,10 +600,110 @@ def edit_modules(data, sizes):
     return dc.tobytes(), log
 
 
+# ---- rescue shout ----------------------------------------------------------------------------------------
+# In the original game every melee hit of Joel carried an event: if the enemy was grappling an ally, Joel
+# shouted at him ("Let her go!", "Son of a bitch!", "Get off!"...), with the line set picked by the ally's
+# gender. Part I still ships the lines and both dialogs, but nothing requests them when the player breaks
+# a buddy struggle. The request is added to the two routines that run when a buddy grab ends (the one shared
+# by the "enter" phases and the one shared by the struggle loops):
+#     (when (and (or (character-in-unsynced-melee-attack-as-attacker? 'player)
+#                    (character-in-melee-attack-as-attacker? 'player))
+#                (npc-is-buddy? buddy))
+#       (request-dialog (if (object-is-female? buddy) RESCUE_HER RESCUE_HIM) 'player buddy 0 0 0 0 0))
+BUDDY_GRABS = "melee/buddy-standing/npc-vs-buddy-grabs"
+RESCUE_HER = 0xB97E6C4AA3260A55         # Joel: "Let her go!", "Get off!", "Son of a bitch!", "Back off!", "Get back!"
+RESCUE_HIM = 0xBAB45A9798FDC1FA         # the same set without "Let her go!"
+STRUGGLE_BROKEN = 0xDBDFFA95C724D4AD    # event broadcast when a buddy struggle loop ends without a next phase
+OP_INT, OP_LOADFN, OP_CALL, OP_GOTO, OP_IF, OP_IFNOT, OP_MOVE, OP_LOADSYM = 12, 21, 28, 45, 46, 47, 67, 74
+
+
+def add_rescue_shout(dc, lam, after_call):
+    """Insert the shout into script function `lam`, right after its only call to `after_call`."""
+    code, syms = dc.q(lam), dc.q(lam + 8)
+    rows = list(dc.instructions(lam))
+    ins = [bytes(dc.b[code + 8 * i:code + 8 * i + 8]) for i, *_ in rows]
+    if not (dc.is_pointer(lam) and dc.is_pointer(lam + 8)) or dc.q(lam + 0x30) >> 32 != len(ins):
+        raise ModError("buddy grab routine with an unexpected header")
+    nsym = max(a for _, op, _, a, _ in rows if op in SYM_OPS) + 1
+    if any(dc.is_pointer(syms + 8 * k) for k in range(nsym)) or dc.q(lam + 0x18) != 4 * len(ins) + 4 * (nsym + 3):
+        raise ModError("buddy grab routine with an unexpected symbol table")
+    reg, calls = {}, []
+    for i, op, dst, a, b2 in rows:
+        if op in SYM_OPS:
+            reg[dst] = dc.q(syms + 8 * a)
+        elif op in MOVE_OPS:
+            reg[dst] = reg.get(a)
+        elif op in (27, 28):
+            if reg.get(a) == sid64(after_call):
+                calls.append(i)
+            reg[dst] = None
+    # r2 must be the copy of the buddy (second character argument); the call must be followed by a jump, so
+    # no register is live there and the scratch registers below are free
+    if len(calls) != 1 or ins[2][:4] != bytes([OP_MOVE, 2, ARG_BASE + 2, 0]) or ins[calls[0] + 1][0] != OP_GOTO:
+        raise ModError("buddy grab routine with an unexpected shape")
+    at = calls[0] + 1
+    names = ("character-in-unsynced-melee-attack-as-attacker?", "character-in-melee-attack-as-attacker?", "player",
+             "npc-is-buddy?", "object-is-female?", "request-dialog")
+    new_syms = [dc.q(syms + 8 * k) for k in range(nsym)] + [sid64(n) for n in names] + [RESCUE_HER, RESCUE_HIM]
+    s_unsynced, s_synced, s_player, s_buddy, s_female, s_dialog, s_her, s_him = range(nsym, nsym + 8)
+    r, r2, args = 7, 8, list(range(9, 17))                # scratch registers; args[0..7] become the 8 arguments
+    go, call, end = at + 10, at + 20, at + 37
+
+    def i8(op, dst=0, a=0, b=0):
+        return bytes([op, dst, a, b, 0, 0, 0, 0])
+
+    def jump(op, target, cond=0):
+        return i8(op, target & 0xFF, cond, target >> 8)
+
+    block = [i8(OP_LOADFN, r, s_unsynced), i8(OP_LOADSYM, r2, s_player), i8(OP_MOVE, ARG_BASE, r2),
+             i8(OP_CALL, r, r, 1), jump(OP_IF, go, r),
+             i8(OP_LOADFN, r, s_synced), i8(OP_LOADSYM, r2, s_player), i8(OP_MOVE, ARG_BASE, r2),
+             i8(OP_CALL, r, r, 1), jump(OP_IFNOT, end, r),
+             i8(OP_LOADFN, r, s_buddy), i8(OP_MOVE, ARG_BASE, 2), i8(OP_CALL, r, r, 1), jump(OP_IFNOT, end, r),
+             i8(OP_LOADFN, r, s_female), i8(OP_MOVE, ARG_BASE, 2), i8(OP_CALL, r, r, 1),
+             i8(OP_LOADSYM, args[0], s_her), jump(OP_IF, call, r), i8(OP_LOADSYM, args[0], s_him),
+             i8(OP_LOADFN, r, s_dialog), i8(OP_LOADSYM, args[1], s_player), i8(OP_MOVE, args[2], 2)]
+    block += [i8(OP_INT, x, 0) for x in args[3:]]
+    block += [i8(OP_MOVE, ARG_BASE + k, x) for k, x in enumerate(args)]
+    block += [i8(OP_CALL, r, r, len(args))]
+    if len(block) != end - at:
+        raise ModError("internal error: rescue shout block")
+    moved = []
+    for x in ins:                                         # jumps past the insertion point move with the code
+        if x[0] in (OP_GOTO, OP_IF, OP_IFNOT):
+            target = x[1] | (x[3] << 8)
+            if target >= at:
+                x = jump(x[0], target + len(block), x[2])
+        moved.append(x)
+    new_ins = moved[:at] + block + moved[at:]
+    dc.setq(lam, dc.append(b"".join(new_ins)))
+    dc.setq(lam + 8, dc.append(struct.pack("<%dQ" % len(new_syms), *new_syms)))
+    dc.setq(lam + 0x18, 4 * len(new_ins) + 4 * (len(new_syms) + 3))
+    dc.setq(lam + 0x30, (len(new_ins) << 32) | (dc.q(lam + 0x30) & 0xFFFFFFFF))
+
+
+def edit_buddy_grabs(data):
+    dc = DCFile(data)
+    enter, loop = [], []
+    for lam in dc.lambdas():
+        syms = dc.q(lam + 8)
+        vals = {dc.q(syms + 8 * a) for _, op, _, a, _ in dc.instructions(lam) if op in SYM_OPS}
+        if vals == {sid64("fact-remove"), sid64("stunned")}:
+            enter.append(lam)
+        elif {sid64("loop-valid"), sid64("buddy-low-health-state"), STRUGGLE_BROKEN, sid64("broadcast-event")} <= vals \
+                and sid64("request-dialog") not in vals:
+            loop.append(lam)
+    if len(enter) != 1 or len(loop) != 1:
+        raise ModError("buddy grab routines not found (%d enter, %d loop)" % (len(enter), len(loop)))
+    add_rescue_shout(dc, enter[0], "fact-remove")
+    add_rescue_shout(dc, loop[0], "broadcast-event")
+    return dc.tobytes(), ["rescue shout: Joel shouts when he hits the enemy that is grabbing his companion"]
+
+
 def build(files):
     """files: {relative path: bytes} of bin.psarc. Returns ({path: new bytes}, log)."""
     need = ("dc1/melee/t1x/stairs/joel-stairs-attacks.bin", "dc1/weapon-gameplay.bin", "dc1/melee/melee-lists.bin",
-            "dc1/modules.bin")
+            "dc1/modules.bin", "dc1/" + BUDDY_GRABS + ".bin")
     for n in need:
         if n not in files:
             raise ModError("%s is missing from bin.psarc" % n)
@@ -612,6 +715,9 @@ def build(files):
         out[path], lg = edit_list(files[path], module)
         log += lg
         sizes[module] = (len(files[path]), len(out[path]))
+    out[need[4]], lg = edit_buddy_grabs(files[need[4]])
+    log += lg
+    sizes[BUDDY_GRABS] = (len(files[need[4]]), len(out[need[4]]))
     out[need[3]], lg = edit_modules(files[need[3]], sizes)
     log += lg
     for path, data in out.items():                               # everything must still parse
