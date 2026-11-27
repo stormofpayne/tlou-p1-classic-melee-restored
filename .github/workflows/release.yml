@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, for example 1.0.1"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the version
+        id: version
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $v = $env:INPUT_VERSION.Trim().TrimStart('v', 'V')
+          if ($v -notmatch '^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$') {
+            throw "Invalid version '$env:INPUT_VERSION'. Use something like 1.0.1"
+          }
+          if (git tag --list "v$v") {
+            throw "The tag v$v already exists"
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Write the version into the code
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $file = 'classic_melee_restored.py'
+          $text = [IO.File]::ReadAllText($file)
+          $pattern = '(?m)^VERSION = "[^"]*"'
+          if ([regex]::Matches($text, $pattern).Count -ne 1) {
+            throw "Expected exactly one VERSION line in $file"
+          }
+          [IO.File]::WriteAllText($file, [regex]::Replace($text, $pattern, "VERSION = `"$env:VERSION`""))
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Build the exe
+        run: |
+          python -m pip install --disable-pip-version-check -r requirements-build.txt
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name ClassicMeleeRestored gui.py
+
+      - name: Check the exe
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $p = Start-Process -FilePath dist\ClassicMeleeRestored.exe -ArgumentList '--version' `
+                             -Wait -NoNewWindow -PassThru -RedirectStandardOutput version.txt
+          $out = (Get-Content version.txt -Raw).Trim()
+          if ($p.ExitCode -ne 0 -or $out -ne "Classic Melee Restored $env:VERSION") {
+            throw "The exe reported '$out' (exit code $($p.ExitCode))"
+          }
+          Write-Output $out
+
+      - name: Package
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          Compress-Archive -Path dist\ClassicMeleeRestored.exe, README.md, LICENSE `
+                           -DestinationPath "ClassicMeleeRestored-v$env:VERSION.zip"
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "v$env:VERSION" `
+            dist\ClassicMeleeRestored.exe "ClassicMeleeRestored-v$env:VERSION.zip" `
+            --target $env:GITHUB_SHA `
+            --title "Classic Melee Restored $env:VERSION" `
+            --generate-notes
